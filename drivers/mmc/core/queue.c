@@ -261,6 +261,18 @@ static blk_status_t mmc_mq_queue_rq(struct blk_mq_hw_ctx *hctx,
 		return BLK_STS_IOERR;
 	}
 
+	/*
+	 * A password-locked SD card must never receive normal block I/O.
+	 * Only driver-command requests remain available; block.c applies the
+	 * strict CMD13/CMD16/CMD42 whitelist to those requests.
+	 */
+	if (mmc_card_cmd42_recovery(card) &&
+	    req_op(req) != REQ_OP_DRV_IN &&
+	    req_op(req) != REQ_OP_DRV_OUT) {
+		req->rq_flags |= RQF_QUIET;
+		return BLK_STS_IOERR;
+	}
+
 	issue_type = mmc_issue_type(mq, req);
 
 	spin_lock_irq(&mq->lock);

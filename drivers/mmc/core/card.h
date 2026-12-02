@@ -11,6 +11,7 @@
 #define _MMC_CORE_CARD_H
 
 #include <linux/mmc/card.h>
+#include <linux/mmc/mmc.h>
 
 #define mmc_card_name(c)	((c)->cid.prod_name)
 #define mmc_card_id(c)		(dev_name(&(c)->dev))
@@ -38,6 +39,36 @@
 #define mmc_card_set_removed(c) ((c)->state |= MMC_CARD_REMOVED)
 #define mmc_card_set_suspended(c) ((c)->state |= MMC_STATE_SUSPENDED)
 #define mmc_card_clr_suspended(c) ((c)->state &= ~MMC_STATE_SUSPENDED)
+
+#define MMC_STATE_CMD42_RECOVERY (1 << 6)
+
+#define mmc_card_cmd42_recovery(c) 	((c) && ((c)->state & MMC_STATE_CMD42_RECOVERY))
+#define mmc_card_set_cmd42_recovery(c) 	((c)->state |= MMC_STATE_CMD42_RECOVERY)
+#define mmc_card_clr_cmd42_recovery(c) 	((c)->state &= ~MMC_STATE_CMD42_RECOVERY)
+
+/*
+ * CMD42 is defined for SD memory cards that advertise the lock-card
+ * command class in their CSD.  Do not infer support from the card CID or
+ * from a successful ioctl alone.
+ */
+static inline bool mmc_card_cmd42_supported(struct mmc_card *card)
+{
+	return mmc_card_sd(card) && (card->csd.cmdclass & CCC_LOCK_CARD);
+}
+
+/*
+ * While an SD card is locked (or its post-unlock reinitialization failed),
+ * only the status, block-length and lock/unlock commands may pass the
+ * host's ever_unplugged guard.
+ */
+static inline bool mmc_card_cmd42_recovery_cmd(struct mmc_card *card,
+						       unsigned int opcode)
+{
+	return mmc_card_cmd42_recovery(card) &&
+	       (opcode == MMC_SEND_STATUS ||
+		opcode == MMC_SET_BLOCKLEN ||
+		opcode == MMC_LOCK_UNLOCK);
+}
 
 /*
  * The world is not perfect and supplies us with broken mmc/sdio devices.

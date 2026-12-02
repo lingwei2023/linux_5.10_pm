@@ -445,6 +445,147 @@ static int card_busy_detect(struct mmc_card *card, unsigned int timeout_ms,
 	return err;
 }
 
+#ifdef CONFIG_MMC_SD_CMD42
+/*
+ * CMD42 mode byte, SD Physical Layer Spec 6.10 / JEDEC eMMC 6.6.13:
+ * bit0 LOCK_UNLOCK (1=lock), bit1 CLR_PWD, bit2 SET_PWD, bit3 ERASE.
+ */
+#define MMC_SD_CMD42_UNLOCK		0x00
+#define MMC_SD_CMD42_LOCK		0x01
+#define MMC_SD_CMD42_CLEAR_PWD	0x02
+#define MMC_SD_CMD42_SET_PWD		0x04
+#define MMC_SD_CMD42_SET_PWD_LOCK	0x05
+#define MMC_SD_CMD42_FORCE_ERASE	0x08
+#define MMC_SD_CMD42_MAX_PASSWORD	16
+
+static int mmc_blk_cmd42_validate(struct mmc_card *card,
+				  struct mmc_blk_ioc_data *idata,
+				  bool *lock_card, bool *verify_status)
+{
+	struct mmc_ioc_cmd *ic = &idata->ic;
+	const u8 *payload = idata->buf;
+	bool recovery = mmc_card_cmd42_recovery(card);
+	unsigned int i;
+
+	if (!mmc_card_cmd42_supported(card) || mmc_host_is_spi(card->host))
+		return -EOPNOTSUPP;
+
+	/* In recovery state, raw MMC_IOC_CMD is reduced to this exact list. */
+	if (ic->opcode == MMC_SEND_STATUS) {
+		if (idata->buf_bytes || ic->write_flag || ic->is_acmd ||
+		    ic->arg != (card->rca << 16) || ic->flags != MMC_RSP_R1 ||
+		    ic->blksz || ic->blocks || ic->postsleep_min_us ||
+		    ic->postsleep_max_us || ic->data_timeout_ns ||
+		    ic->cmd_timeout_ms || ic->__pad)
+			return -EPERM;
+		return 0;
+	}
+
+	if (ic->opcode == MMC_SET_BLOCKLEN) {
+		if (idata->buf_bytes || ic->write_flag || ic->is_acmd ||
+		    (ic->arg != 2 && ic->arg != 512) ||
+		    ic->flags != MMC_RSP_R1 || ic->blksz || ic->blocks ||
+		    ic->postsleep_min_us || ic->postsleep_max_us ||
+		    ic->data_timeout_ns || ic->cmd_timeout_ms || ic->__pad)
+			return -EPERM;
+		return 0;
+	}
+
+	if (ic->opcode != MMC_LOCK_UNLOCK)
+		return recovery ? -EPERM : 0;
+
+	/*
+	 * CMD42 sanity for all SD cards: one written ADTC data block and a
+	 * zero argument.  The strict layout checks (512-byte block, no
+	 * timing overrides, zero padding, bounded password length) apply
+	 * only in the restricted recovery state, so that existing raw-CMD42
+	 * users keep working on a normal card.
+	 */
+	if (!ic->write_flag || ic->is_acmd || ic->arg || ic->blocks != 1 ||
+	    ic->flags != (MMC_RSP_R1 | MMC_CMD_ADTC) ||
+	    ic->blksz < 2 || idata->buf_bytes < 2 || !payload)
+		return -EPERM;
+
+	if (recovery) {
+		if (ic->blksz != 512 || idata->buf_bytes != 512 ||
+		    ic->postsleep_min_us || ic->postsleep_max_us ||
+		    ic->data_timeout_ns || ic->cmd_timeout_ms > 30000 ||
+		    ic->__pad ||
+		    payload[1] > MMC_SD_CMD42_MAX_PASSWORD)
+			return -EPERM;
+
+		/*
+		 * Unused bytes in the lock/unlock data block are reserved
+		 * as zero.
+		 */
+		for (i = 2 + payload[1]; i < 512; i++) {
+			if (payload[i])
+				return -EPERM;
+		}
+	}
+
+	switch (payload[0]) {
+	case MMC_SD_CMD42_UNLOCK:
+		/* UNLOCK and FORCE_ERASE are guarded recovery commands. */
+		if (!recovery)
+			return -EPERM;
+		break;
+	case MMC_SD_CMD42_LOCK:
+	case MMC_SD_CMD42_SET_PWD_LOCK:
+		if (recovery)
+			return -EPERM;
+		*lock_card = true;
+		break;
+	case MMC_SD_CMD42_SET_PWD:
+		if (recovery)
+			return -EPERM;
+		break;
+	case MMC_SD_CMD42_CLEAR_PWD:
+		/* Also covers 0x03 (CLR_PWD|SET_PWD, password replace). */
+		break;
+	case MMC_SD_CMD42_FORCE_ERASE:
+		/*
+		 * PWDLEN=0 (password-less erase) is also accepted: the SD
+		 * spec leaves ambiguous whether the old password must be
+		 * provided; the card decides.  Recovery state only.
+		 */
+		if (!recovery)
+			return -EPERM;
+		break;
+	default:
+		/* Outside recovery leave unknown combinations to the card. */
+		if (!recovery)
+			break;
+		return -EPERM;
+	}
+
+	*verify_status = true;
+	return 0;
+}
+
+static bool mmc_blk_cmd42_exclusive(struct block_device *bdev)
+{
+	bool exclusive;
+
+	if (!bdev)
+		return false;
+
+	/*
+	 * Linux 5.10 bd_finish_claiming() increments bd_holders twice when
+	 * the claimed device is the whole disk (whole == bdev).  Therefore
+	 * the single O_EXCL opener has bd_holders == 2, not 1.
+	 * Keep requiring one opener and no partitions/superblock.
+	 */
+	mutex_lock(&bdev->bd_mutex);
+	exclusive = bdev->bd_contains == bdev && bdev->bd_holder &&
+		    bdev->bd_holders == 2 && bdev->bd_openers == 1 &&
+		    !bdev->bd_part_count && !bdev->bd_super;
+	mutex_unlock(&bdev->bd_mutex);
+
+	return exclusive;
+}
+#endif
+
 static int __mmc_blk_ioctl_cmd(struct mmc_card *card, struct mmc_blk_data *md,
 			       struct mmc_blk_ioc_data *idata)
 {
@@ -454,9 +595,25 @@ static int __mmc_blk_ioctl_cmd(struct mmc_card *card, struct mmc_blk_data *md,
 	struct scatterlist sg;
 	int err;
 	unsigned int target_part;
+#ifdef CONFIG_MMC_SD_CMD42
+	bool cmd42_lock = false;
+	bool cmd42_verify = false;
+	u32 cmd42_status = 0;
+#endif
 
 	if (!card || !md || !idata)
 		return -EINVAL;
+
+#ifdef CONFIG_MMC_SD_CMD42
+	/* Restrict every raw command while locked; validate CMD42 on all SD cards. */
+	if (mmc_card_cmd42_recovery(card) ||
+	    idata->ic.opcode == MMC_LOCK_UNLOCK) {
+		err = mmc_blk_cmd42_validate(card, idata, &cmd42_lock,
+					     &cmd42_verify);
+		if (err)
+			return err;
+	}
+#endif
 
 	/*
 	 * The RPMB accesses comes in from the character device, so we
@@ -540,6 +697,39 @@ static int __mmc_blk_ioctl_cmd(struct mmc_card *card, struct mmc_blk_data *md,
 	    (cmd.opcode == MMC_SWITCH))
 		return mmc_sanitize(card);
 
+#ifdef CONFIG_MMC_SD_CMD42
+	if (cmd.opcode == MMC_LOCK_UNLOCK) {
+		u8 mode = idata->buf[0];
+		bool locked;
+
+		/* Validate current card state before any password-changing command. */
+		err = mmc_send_status(card, &cmd42_status);
+		if (err)
+			return err;
+		if (cmd42_status & (R1_ERROR | R1_LOCK_UNLOCK_FAILED |
+				    R1_ILLEGAL_COMMAND))
+			return -EIO;
+		locked = !!(cmd42_status & R1_CARD_IS_LOCKED);
+
+		if (mode == MMC_SD_CMD42_UNLOCK ||
+		    mode == MMC_SD_CMD42_FORCE_ERASE) {
+			if (!locked || !mmc_card_cmd42_recovery(card))
+				return -EPERM;
+		} else if (locked) {
+			return -EBUSY;
+		}
+
+		/*
+		 * The synchronous driver request has drained in-flight block I/O.
+		 * Arm the guard before transmitting LOCK so subsequent requests
+		 * cannot race the card's transition to the locked state.
+		 */
+		if (cmd42_lock) {
+			mmc_card_set_cmd42_recovery(card);
+			md->disk->flags |= GENHD_FL_NO_PART_SCAN;
+		}
+	}
+#endif
 	mmc_wait_for_req(card->host, &mrq);
 
 	if (cmd.error) {
@@ -580,6 +770,47 @@ static int __mmc_blk_ioctl_cmd(struct mmc_card *card, struct mmc_blk_data *md,
 
 	memcpy(&(idata->ic.response), cmd.resp, sizeof(cmd.resp));
 
+#ifdef CONFIG_MMC_SD_CMD42
+	if (cmd42_verify ||
+	    (mmc_card_cmd42_recovery(card) && cmd.opcode == MMC_SEND_STATUS)) {
+		/* CMD13 already returned the authoritative status for a probe. */
+		if (cmd.opcode == MMC_SEND_STATUS) {
+			cmd42_status = cmd.resp[0];
+		} else {
+			err = mmc_send_status(card, &cmd42_status);
+			if (err)
+				return err;
+		}
+		if (cmd42_status & (R1_ERROR | R1_LOCK_UNLOCK_FAILED |
+				    R1_ILLEGAL_COMMAND))
+			return -EIO;
+
+		if (cmd42_status & R1_CARD_IS_LOCKED) {
+			mmc_card_set_cmd42_recovery(card);
+			md->disk->flags |= GENHD_FL_NO_PART_SCAN;
+			pr_info("%s: SD CMD42 card locked; normal block I/O disabled\n",
+				mmc_hostname(card->host));
+		} else if (mmc_card_cmd42_recovery(card)) {
+			/*
+			 * Unlock succeeded, but locked-card initialization skipped
+			 * SCR/SSR and transfer-mode setup. Keep I/O blocked until a
+			 * complete power-cycle and SD reinitialization succeeds.
+			 */
+			err = mmc_hw_reset(card->host);
+			if (err) {
+				pr_err("%s: SD CMD42 unlock reinitialization failed: %d\n",
+				       mmc_hostname(card->host), err);
+				return err;
+			}
+			if (WARN_ON_ONCE(mmc_card_cmd42_recovery(card)))
+				return -EIO;
+			md->disk->flags &= ~GENHD_FL_NO_PART_SCAN;
+			pr_info("%s: SD CMD42 unlocked and reinitialized; partition rescan required\n",
+				mmc_hostname(card->host));
+		}
+	}
+#endif
+
 	if (idata->rpmb || (cmd.flags & MMC_RSP_R1B) == MMC_RSP_R1B) {
 		/*
 		 * Ensure RPMB/R1B command has completed by polling CMD13
@@ -592,6 +823,7 @@ static int __mmc_blk_ioctl_cmd(struct mmc_card *card, struct mmc_blk_data *md,
 }
 
 static int mmc_blk_ioctl_cmd(struct mmc_blk_data *md,
+				     struct block_device *bdev,
 			     struct mmc_ioc_cmd __user *ic_ptr,
 			     struct mmc_rpmb_data *rpmb)
 {
@@ -613,6 +845,22 @@ static int mmc_blk_ioctl_cmd(struct mmc_blk_data *md,
 		err = PTR_ERR(card);
 		goto cmd_done;
 	}
+
+#ifdef CONFIG_MMC_SD_CMD42
+	if (idata->ic.opcode == MMC_LOCK_UNLOCK &&
+	    mmc_card_cmd42_supported(card)) {
+		/*
+		 * Lock state changes require an exclusive whole-device opener.
+		 * This prevents a mounted filesystem, open partition, concurrent
+		 * block user or a second raw ioctl client from racing CMD42.
+		 * Userspace must open the whole card with O_EXCL.
+		 */
+		if (!mmc_blk_cmd42_exclusive(bdev)) {
+			err = -EBUSY;
+			goto cmd_done;
+		}
+	}
+#endif
 
 	/*
 	 * Dispatch the ioctl() into the block request queue.
@@ -683,6 +931,18 @@ static int mmc_blk_ioctl_multi_cmd(struct mmc_blk_data *md,
 		goto cmd_err;
 	}
 
+#ifdef CONFIG_MMC_SD_CMD42
+	if (mmc_card_cmd42_recovery(card)) {
+		err = -EPERM;
+		goto cmd_err;
+	}
+	for (i = 0; i < num_of_cmds; i++) {
+		if (idata[i]->ic.opcode == MMC_LOCK_UNLOCK) {
+			err = -EPERM;
+			goto cmd_err;
+		}
+	}
+#endif
 
 	/*
 	 * Dispatch the ioctl()s into the block request queue.
@@ -742,7 +1002,7 @@ static int mmc_blk_ioctl(struct block_device *bdev, fmode_t mode,
 		md = mmc_blk_get(bdev->bd_disk);
 		if (!md)
 			return -EINVAL;
-		ret = mmc_blk_ioctl_cmd(md,
+		ret = mmc_blk_ioctl_cmd(md, bdev,
 					(struct mmc_ioc_cmd __user *)arg,
 					NULL);
 		mmc_blk_put(md);
@@ -2328,6 +2588,9 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	if (area_type & (MMC_BLK_DATA_AREA_RPMB | MMC_BLK_DATA_AREA_BOOT))
 		md->disk->flags |= GENHD_FL_NO_PART_SCAN
 				   | GENHD_FL_SUPPRESS_PARTITION_INFO;
+	if (mmc_card_cmd42_recovery(card) &&
+	    area_type == MMC_BLK_DATA_AREA_MAIN)
+		md->disk->flags |= GENHD_FL_NO_PART_SCAN;
 
 	/*
 	 * As discussed on lkml, GENHD_FL_REMOVABLE should:
@@ -2439,7 +2702,7 @@ static long mmc_rpmb_ioctl(struct file *filp, unsigned int cmd,
 
 	switch (cmd) {
 	case MMC_IOC_CMD:
-		ret = mmc_blk_ioctl_cmd(rpmb->md,
+		ret = mmc_blk_ioctl_cmd(rpmb->md, NULL,
 					(struct mmc_ioc_cmd __user *)arg,
 					rpmb);
 		break;

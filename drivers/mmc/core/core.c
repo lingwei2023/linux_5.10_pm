@@ -245,9 +245,11 @@ static void __mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 	}
 
 	/*
-	 * Block all CMD except for CMD0 once CARD ever unplugged
+	 * After a host reset failure, allow only CMD0 unless a password-locked
+	 * SD card is in the restricted CMD42 recovery state.
 	 */
-	if (host->ever_unplugged && mrq->cmd->opcode != 0) {
+	if (host->ever_unplugged && mrq->cmd->opcode != 0 &&
+	    !mmc_card_cmd42_recovery_cmd(host->card, mrq->cmd->opcode)) {
 		mrq->cmd->error = -EBUSY;
 		mmc_complete_cmd(mrq);
 		complete(&mrq->completion);
@@ -354,12 +356,14 @@ int mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 		return -ENOMEDIUM;
 
 	/*
-	 * Block all CMD except for CMD0 once CARD ever unplugged
+	 * After a host reset failure, allow only CMD0 unless a password-locked
+	 * SD card is in the restricted CMD42 recovery state.
 	 */
 	if (host->ever_unplugged) {
 		if (mrq->cmd->opcode == 0)
 			host->ever_unplugged = false;
-		else
+		else if (!mmc_card_cmd42_recovery_cmd(host->card,
+						      mrq->cmd->opcode))
 			return -ENOMEDIUM;
 	}
 

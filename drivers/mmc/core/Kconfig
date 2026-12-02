@@ -44,6 +44,19 @@ config MMC_BLOCK
 	  mount the filesystem. Almost everyone wishing MMC support
 	  should say Y or M here.
 
+config MMC_SD_CMD42
+	bool "SD CMD42 lock/unlock and recovery support"
+	depends on MMC_BLOCK
+	default n
+	help
+	  Enable SD-card password lock/unlock support for cards that advertise
+	  CCC_LOCK_CARD in their CSD.  Locked cards are exposed only through a
+	  restricted recovery path: normal block I/O and partition scanning are
+	  disabled until CMD42 unlock and full SD reinitialization succeed.
+	  Unsupported SD cards and non-SD devices retain their normal behavior.
+	  Explicitly opt in after validating the board and SD-card compatibility
+	  matrix; do not enable for an untested production image.
+
 config MMC_BLOCK_MINORS
 	int "Number of minors per block device"
 	depends on MMC_BLOCK

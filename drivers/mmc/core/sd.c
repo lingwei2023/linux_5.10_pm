@@ -12,6 +12,7 @@
 #include <linux/slab.h>
 #include <linux/stat.h>
 #include <linux/pm_runtime.h>
+#include <linux/string.h>
 
 #include <linux/mmc/host.h>
 #include <linux/mmc/card.h>
@@ -25,6 +26,7 @@
 #include "mmc_ops.h"
 #include "sd.h"
 #include "sd_ops.h"
+
 
 static const unsigned int tran_exp[] = {
 	10000,		100000,		1000000,	10000000,
@@ -1002,12 +1004,16 @@ static int mmc_sd_init_card(struct mmc_host *host, u32 ocr,
 	u32 cid[4];
 	u32 rocr = 0;
 	bool v18_fixup_failed = false;
+#ifdef CONFIG_MMC_SD_CMD42
+	bool recovery_locked = false;
+#endif
 
 	WARN_ON(!host->claimed);
 retry:
 	err = mmc_sd_get_cid(host, ocr, cid, &rocr);
-	if (err)
+	if (err) {
 		return err;
+	}
 
 	if (oldcard) {
 		if (memcmp(cid, oldcard->raw_cid, sizeof(cid)) != 0) {
@@ -1069,7 +1075,39 @@ retry:
 			goto free_card;
 	}
 
-	err = mmc_sd_setup_card(host, card, oldcard != NULL);
+#ifdef CONFIG_MMC_SD_CMD42
+	/*
+	 * A card that advertises CCC_LOCK_CARD must be checked before any
+	 * data-based setup (SCR/SSR, switch functions or bus-width changes).
+	 * Those commands cannot be used while the card is password-locked.
+	 * Cards without this CSD capability follow the unmodified SD path.
+	 */
+	if (!mmc_host_is_spi(host) && mmc_card_cmd42_supported(card)) {
+		u32 status = 0;
+
+		err = mmc_send_status(card, &status);
+		if (err) {
+			/*
+			 * A transient CMD13 failure must not fail card
+			 * enumeration.  Fall back to the normal setup path;
+			 * if the card is actually locked, the data-based
+			 * setup below fails on its own.
+			 */
+			pr_warn("%s: CMD42-capable SD card status query failed: %d\n",
+				mmc_hostname(host), err);
+			err = 0;
+		} else if (status & R1_CARD_IS_LOCKED) {
+			recovery_locked = true;
+			mmc_card_set_cmd42_recovery(card);
+			pr_warn("%s: SD card is password-locked; entering restricted CMD42 recovery mode\n",
+				mmc_hostname(host));
+			goto done;
+		}
+	}
+#endif
+
+	err = mmc_sd_setup_card(host, card,
+			oldcard != NULL && !mmc_card_cmd42_recovery(card));
 	if (err)
 		goto free_card;
 
@@ -1154,6 +1192,14 @@ retry:
 		goto free_card;
 	}
 done:
+#ifdef CONFIG_MMC_SD_CMD42
+	/* A previously locked card exits recovery only after full SD setup. */
+	if (!recovery_locked && mmc_card_cmd42_recovery(card)) {
+		mmc_card_clr_cmd42_recovery(card);
+		pr_info("%s: CMD42 recovery reinitialization completed\n",
+			mmc_hostname(host));
+	}
+#endif
 	host->card = card;
 	return 0;
 
